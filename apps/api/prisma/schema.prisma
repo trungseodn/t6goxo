@@ -133,6 +133,9 @@ model ztteam_pages {
   images                    ztteam_images[]
   image_history             ztteam_image_history[]
   youtube_settings          ztteam_page_youtube_settings?
+
+  @@index([fb_account_id])
+  @@index([fb_page_id])
 }
 
 model ztteam_page_sources {
@@ -144,6 +147,8 @@ model ztteam_page_sources {
   is_active          Boolean  @default(true)
   
   page               ztteam_pages @relation(fields: [page_id], references: [id], onDelete: Cascade)
+
+  @@index([page_id])
 }
 
 model ztteam_target_sites {
@@ -174,6 +179,8 @@ model ztteam_crawl_sources {
 
   target_site        ztteam_target_sites @relation(fields: [target_site_id], references: [id], onDelete: Cascade)
   history            ztteam_crawl_history[]
+
+  @@index([target_site_id])
 }
 
 model ztteam_crawl_history {
@@ -237,6 +244,11 @@ model ztteam_reels {
   updated_at      DateTime  @updatedAt
 
   page            ztteam_pages? @relation(fields: [page_id], references: [id], onDelete: Cascade)
+
+  @@index([page_id, is_posted, status, posted_at])
+  @@index([page_id, status, updated_at])
+  @@index([status, is_posted, created_at])
+  @@index([is_posted, link_injected, posted_at])
 }
 
 model ztteam_settings {
@@ -293,6 +305,14 @@ model ztteam_images {
   updated_at      DateTime  @updatedAt
 
   page            ztteam_pages? @relation(fields: [page_id], references: [id], onDelete: Cascade)
+
+  @@index([page_id, is_posted, posted_at])
+  @@index([page_id, is_posted, status])
+  @@index([page_id, status, updated_at])
+  @@index([status, is_posted, created_at])
+  @@index([is_posted, comment_step, posted_at])
+  @@index([is_posted, link_injected, posted_at])
+  @@index([video_status, status])
 }
 
 /** Tracks which posts have been used for images on each page */

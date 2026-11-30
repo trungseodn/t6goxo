@@ -5,12 +5,15 @@ import { TelegramService } from '../telegram/telegram.service';
 import { ZTTeamAIService } from '../ai/ai.service';
 import { ZTTeamStoryTestService } from '../story-test/story-test.service';
 import { firstValueFrom } from 'rxjs';
+import { ztteam_isUserAdmin } from '../common/ztteam_auth.util';
 
 @Injectable()
 export class ZTTeamFacebookService {
   private readonly logger = new Logger(ZTTeamFacebookService.name);
   private lastBrandingWorkerPingAt: Date | null = null;
   private lastBrandingWorkerName: string | null = null;
+  private readonly insightsCache = new Map<string, { expiresAt: number; data: any[] }>();
+  private readonly INSIGHTS_CACHE_TTL_MS = 10 * 60 * 1000;
 
   ztteam_recordBrandingWorkerHeartbeat(workerName?: string) {
     this.lastBrandingWorkerPingAt = new Date();
@@ -56,12 +59,19 @@ export class ZTTeamFacebookService {
 
       const fbUserId = meResponse.data.id;
       const fbName = meResponse.data.name;
+      const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
 
       /** Kiểm tra nếu tài khoản FB này đã được kết nối bởi một user khác */
       const existingOtherUser = await this.prisma.ztteam_fb_accounts.findFirst({
         where: { fb_user_id: fbUserId, owner_user_id: { not: userId } }
       });
       if (existingOtherUser) {
+        if (isAdmin) {
+          return this.prisma.ztteam_fb_accounts.update({
+            where: { id: existingOtherUser.id },
+            data: { user_token_encrypted: longLivedToken, name: fbName }
+          });
+        }
         /** Kiểm tra xem tài khoản FB cũ này có còn Fanpage nào đang tồn tại không */
         const activePagesCount = await this.prisma.ztteam_pages.count({
           where: { fb_account_id: existingOtherUser.id }
@@ -106,9 +116,10 @@ export class ZTTeamFacebookService {
   }
 
   async ztteam_fetchPages(fbAccountId: string, userId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const fbAccount = await this.prisma.ztteam_fb_accounts.findFirst({
       where: {
-        owner_user_id: userId,
+        ...(isAdmin ? {} : { owner_user_id: userId }),
         OR: [
           { id: fbAccountId },
           { fb_user_id: fbAccountId },
@@ -246,8 +257,8 @@ export class ZTTeamFacebookService {
               data: pageData,
             });
           } 
-          /** Nếu Fanpage thuộc về tài khoản FB khác nhưng CÙNG 1 người dùng Web -> Chuyển giao quyền sở hữu (Nick cũ bị lỗi) */
-          else if (existingPage.fb_account?.owner_user_id === fbAccount.owner_user_id) {
+          /** Nếu Fanpage thuộc về tài khoản FB khác nhưng CÙNG 1 người dùng Web (hoặc Admin thao tác) -> Chuyển giao quyền sở hữu */
+          else if (isAdmin || existingPage.fb_account?.owner_user_id === fbAccount.owner_user_id) {
             await this.prisma.ztteam_pages.update({
               where: { id: existingPage.id },
               data: {
@@ -269,7 +280,7 @@ export class ZTTeamFacebookService {
         }
       }
 
-      return this.ztteam_getConnectedPages(fbAccount.owner_user_id);
+      return this.ztteam_getConnectedPages(userId);
     } catch (error) {
       this.logger.error('Error fetching Facebook pages', error);
       throw error;
@@ -361,9 +372,10 @@ export class ZTTeamFacebookService {
       }
 
       /** 5. Lưu hoặc cập nhật vào ztteam_fb_accounts */
+      const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
       let fbAccount = await this.prisma.ztteam_fb_accounts.findFirst({
         where: {
-          owner_user_id: userId,
+          ...(isAdmin ? {} : { owner_user_id: userId }),
           fb_user_id: fbUserId,
           ...(appId ? { app_id: appId } : {})
         }
@@ -418,7 +430,7 @@ export class ZTTeamFacebookService {
               where: { id: existingPage.id },
               data: pageData
             });
-          } else if (existingPage.fb_account?.owner_user_id === userId) {
+          } else if (isAdmin || existingPage.fb_account?.owner_user_id === userId) {
             await this.prisma.ztteam_pages.update({
               where: { id: existingPage.id },
               data: { ...pageData, fb_account_id: fbAccount.id }
@@ -459,10 +471,9 @@ export class ZTTeamFacebookService {
    * ZTTeam: Lấy danh sách Doanh Nghiệp (BM) kèm cấu trúc tài sản (Apps, System Users, Pages)
    */
   async ztteam_getBusinessesWithAssets(userId: string) {
-    const user = await this.prisma.ztteam_users.findUnique({ where: { id: userId } });
-    const isAdmin = !user || user.role === 'ADMIN';
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
 
-    let whereClause: any = {};
+    const whereClause: any = {};
     if (!isAdmin) {
       whereClause.owner_user_id = userId;
     }
@@ -516,8 +527,17 @@ export class ZTTeamFacebookService {
     }));
   }
 
-  private async ztteam_computePageTimesAndNextVideo(page: any) {
-    let lastRenderTime = page.last_auto_scan_at ? page.last_auto_scan_at : null;
+  /**
+   * Computes render and publish schedule timestamps from pre-fetched page metadata.
+   */
+  private ztteam_computeScheduleTimes(
+    page: any,
+    lastPublishedReel: { updated_at: Date; posted_at?: Date | null; wp_post_title?: string | null; ai_caption?: string | null } | null,
+    lastPublishedImage: { posted_at: Date | null; wp_post_title?: string | null; ai_caption?: string | null } | null,
+    nextReelToPublish: { wp_post_title?: string | null } | null,
+    templateName: string | null,
+  ) {
+    const lastRenderTime = page.last_auto_scan_at ? page.last_auto_scan_at : null;
     let nextRenderTime = null;
     if (page.auto_create_enabled) {
       if (lastRenderTime) {
@@ -527,24 +547,14 @@ export class ZTTeamFacebookService {
       }
     }
 
-    const lastPublishedReel = await this.prisma.ztteam_reels.findFirst({
-      where: { page_id: page.id, status: 'POSTED' },
-      orderBy: { updated_at: 'desc' }
-    });
-    
-    const lastPublishedImage = await this.prisma.ztteam_images.findFirst({
-      where: { page_id: page.id, is_posted: true },
-      orderBy: { posted_at: 'desc' }
-    });
-
-    let lastPublishTime = lastPublishedReel ? lastPublishedReel.updated_at : null;
+    let lastPublishTime = lastPublishedReel ? (lastPublishedReel.posted_at || lastPublishedReel.updated_at) : null;
     let lastPostTitle = lastPublishedReel?.wp_post_title || lastPublishedReel?.ai_caption || null;
     if (lastPublishedImage?.posted_at && (!lastPublishTime || lastPublishedImage.posted_at > lastPublishTime)) {
       lastPublishTime = lastPublishedImage.posted_at;
       lastPostTitle = lastPublishedImage.wp_post_title || lastPublishedImage.ai_caption || null;
     }
-    
-    let nextPublishTime = null;
+
+    let nextPublishTime: Date | null = null;
 
     if (page.auto_publish_enabled === false) {
       nextPublishTime = null;
@@ -598,20 +608,6 @@ export class ZTTeamFacebookService {
       nextPublishTime = ztteam_foundTime;
     }
 
-    const nextReelToPublish = await this.prisma.ztteam_reels.findFirst({
-      where: { page_id: page.id, status: 'COMPLETED', is_posted: false },
-      orderBy: { created_at: 'asc' }
-    });
-
-    let templateName = null;
-    if (page.default_reel_template_id) {
-      const tpl = await this.prisma.ztteam_templates.findUnique({
-        where: { id: page.default_reel_template_id },
-        select: { name: true }
-      });
-      templateName = tpl ? tpl.name : null;
-    }
-
     return {
       lastRenderTime,
       nextRenderTime,
@@ -623,9 +619,44 @@ export class ZTTeamFacebookService {
     };
   }
 
+  private async ztteam_computePageTimesAndNextVideo(page: any) {
+    const [lastPublishedReel, lastPublishedImage, nextReelToPublish, tpl] = await Promise.all([
+      this.prisma.ztteam_reels.findFirst({
+        where: { page_id: page.id, status: 'POSTED' },
+        orderBy: { updated_at: 'desc' },
+        select: { updated_at: true, posted_at: true, wp_post_title: true, ai_caption: true },
+      }),
+      this.prisma.ztteam_images.findFirst({
+        where: { page_id: page.id, is_posted: true },
+        orderBy: { posted_at: 'desc' },
+        select: { posted_at: true, wp_post_title: true, ai_caption: true },
+      }),
+      this.prisma.ztteam_reels.findFirst({
+        where: { page_id: page.id, status: 'COMPLETED', is_posted: false },
+        orderBy: { created_at: 'asc' },
+        select: { wp_post_title: true },
+      }),
+      page.default_reel_template_id
+        ? this.prisma.ztteam_templates.findUnique({
+            where: { id: page.default_reel_template_id },
+            select: { name: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    return this.ztteam_computeScheduleTimes(
+      page,
+      lastPublishedReel,
+      lastPublishedImage,
+      nextReelToPublish,
+      tpl ? tpl.name : null,
+    );
+  }
+
   async ztteam_getConnectedPages(userId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const fbAccounts = await this.prisma.ztteam_fb_accounts.findMany({
-      where: { owner_user_id: userId },
+      where: isAdmin ? undefined : { owner_user_id: userId },
       select: { id: true }
     });
 
@@ -635,7 +666,7 @@ export class ZTTeamFacebookService {
 
     /** ZTTeam: Nạp danh mục website WordPress để map sang domain hiển thị trên Card Fanpage */
     const targetSites = await this.prisma.ztteam_target_sites.findMany({
-      where: { owner_user_id: userId },
+      where: isAdmin ? undefined : { owner_user_id: userId },
       select: { id: true, wp_url: true }
     });
     const targetSiteMap = new Map<string, string>();
@@ -649,6 +680,90 @@ export class ZTTeamFacebookService {
       orderBy: { name: 'asc' }
     });
 
+    if (pages.length === 0) return [];
+
+    const pageIds = pages.map(p => p.id);
+    const templateIds = [...new Set(pages.map(p => p.default_reel_template_id).filter((id): id is string => Boolean(id)))];
+
+    /** Batch-load last published posts, next queued reels, pending counts, and template names in parallel */
+    const [
+      lastPublishedReels,
+      lastPublishedImages,
+      nextReelsToPublish,
+      pendingImageGroups,
+      pendingReelGroups,
+      templates,
+    ] = await Promise.all([
+      this.prisma.ztteam_reels.findMany({
+        where: { page_id: { in: pageIds }, status: 'POSTED' },
+        orderBy: { updated_at: 'desc' },
+        distinct: ['page_id'],
+        select: { page_id: true, updated_at: true, posted_at: true, wp_post_title: true, ai_caption: true },
+      }),
+      this.prisma.ztteam_images.findMany({
+        where: { page_id: { in: pageIds }, is_posted: true },
+        orderBy: { posted_at: 'desc' },
+        distinct: ['page_id'],
+        select: { page_id: true, posted_at: true, wp_post_title: true, ai_caption: true },
+      }),
+      this.prisma.ztteam_reels.findMany({
+        where: { page_id: { in: pageIds }, status: 'COMPLETED', is_posted: false },
+        orderBy: { created_at: 'asc' },
+        distinct: ['page_id'],
+        select: { page_id: true, wp_post_title: true },
+      }),
+      this.prisma.ztteam_images.groupBy({
+        by: ['page_id'],
+        where: { page_id: { in: pageIds }, is_posted: false, status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] } },
+        _count: { _all: true },
+      }),
+      this.prisma.ztteam_reels.groupBy({
+        by: ['page_id'],
+        where: { page_id: { in: pageIds }, is_posted: false, status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] } },
+        _count: { _all: true },
+      }),
+      templateIds.length > 0
+        ? this.prisma.ztteam_templates.findMany({
+            where: { id: { in: templateIds } },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const lastPublishedReelMap = new Map<string, (typeof lastPublishedReels)[number]>();
+    for (const r of lastPublishedReels) {
+      if (r.page_id) lastPublishedReelMap.set(r.page_id, r);
+    }
+    const lastPublishedImageMap = new Map<string, (typeof lastPublishedImages)[number]>();
+    for (const img of lastPublishedImages) {
+      if (img.page_id) lastPublishedImageMap.set(img.page_id, img);
+    }
+    const nextReelMap = new Map<string, (typeof nextReelsToPublish)[number]>();
+    for (const r of nextReelsToPublish) {
+      if (r.page_id) nextReelMap.set(r.page_id, r);
+    }
+    const pendingImagesCountMap = new Map<string, number>();
+    for (const g of pendingImageGroups) {
+      if (g.page_id) pendingImagesCountMap.set(g.page_id, g._count._all);
+    }
+    const pendingReelsCountMap = new Map<string, number>();
+    for (const g of pendingReelGroups) {
+      if (g.page_id) pendingReelsCountMap.set(g.page_id, g._count._all);
+    }
+    const templateNameMap = new Map<string, string>();
+    for (const t of templates) {
+      templateNameMap.set(t.id, t.name);
+    }
+
+    const hasPublishedAfter = (pageId: string, since?: Date) => {
+      const img = lastPublishedImageMap.get(pageId);
+      const reel = lastPublishedReelMap.get(pageId);
+      const imgTime = img?.posted_at;
+      const reelTime = reel ? (reel.posted_at || reel.updated_at) : null;
+      if (!since) return Boolean(img || reel);
+      return Boolean((imgTime && imgTime > since) || (reelTime && reelTime > since));
+    };
+
     /**
      * ZTTeam: Nhận diện các Fanpage thực sự đang bị Facebook yêu cầu xác minh danh tính (Subcode 4854002).
      * Chỉ tính là bị chặn nếu:
@@ -661,7 +776,7 @@ export class ZTTeamFacebookService {
     try {
       const recentFailedPosts = await this.prisma.ztteam_images.findMany({
         where: {
-          page_id: { in: pages.map(p => p.id) },
+          page_id: { in: pageIds },
           status: 'FAILED',
           error_log: { contains: '4854002' },
           updated_at: { gte: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000) }
@@ -677,43 +792,28 @@ export class ZTTeamFacebookService {
         }
       }
 
+      const resolvedCheckpointIds: string[] = [];
       for (const p of pages) {
         const failTime = latestFailMap.get(p.id);
         const isMarkedCheckpoint = p.token_status === 'checkpoint_required';
 
         if (isMarkedCheckpoint || failTime) {
-          const [hasLaterSuccessImage, hasLaterSuccessReel] = await Promise.all([
-            this.prisma.ztteam_images.findFirst({
-              where: {
-                page_id: p.id,
-                status: 'POSTED',
-                ...(failTime ? { posted_at: { gt: failTime } } : {})
-              },
-              select: { id: true }
-            }),
-            this.prisma.ztteam_reels.findFirst({
-              where: {
-                page_id: p.id,
-                status: 'POSTED',
-                ...(failTime ? { posted_at: { gt: failTime } } : {})
-              },
-              select: { id: true }
-            })
-          ]);
-
-          if (hasLaterSuccessImage || hasLaterSuccessReel) {
-            // Đã có bài đăng thành công sau thời điểm lỗi -> Checkpoint đã được giải quyết!
-            if (p.token_status === 'checkpoint_required') {
+          if (hasPublishedAfter(p.id, failTime)) {
+            if (isMarkedCheckpoint) {
               p.token_status = 'active';
-              await this.prisma.ztteam_pages.update({
-                where: { id: p.id },
-                data: { token_status: 'active' }
-              }).catch(() => {});
+              resolvedCheckpointIds.push(p.id);
             }
           } else {
             checkpointPageIds.add(p.id);
           }
         }
+      }
+
+      if (resolvedCheckpointIds.length > 0) {
+        await this.prisma.ztteam_pages.updateMany({
+          where: { id: { in: resolvedCheckpointIds } },
+          data: { token_status: 'active' }
+        }).catch(() => {});
       }
     } catch (e: any) {
       /** Bỏ qua lỗi phụ */
@@ -725,7 +825,6 @@ export class ZTTeamFacebookService {
      */
     const publishErrorMap = new Map<string, string>();
     try {
-      const pageIds = pages.map(p => p.id);
       const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
       const [failedImages, failedReels] = await Promise.all([
         this.prisma.ztteam_images.findMany({
@@ -763,45 +862,25 @@ export class ZTTeamFacebookService {
       for (const p of pages) {
         if (checkpointPageIds.has(p.id)) continue;
         const failInfo = latestGeneralFailMap.get(p.id);
-        if (failInfo) {
-          const [hasLaterSuccessImage, hasLaterSuccessReel] = await Promise.all([
-            this.prisma.ztteam_images.findFirst({
-              where: {
-                page_id: p.id,
-                status: 'POSTED',
-                posted_at: { gt: failInfo.time }
-              },
-              select: { id: true }
-            }),
-            this.prisma.ztteam_reels.findFirst({
-              where: {
-                page_id: p.id,
-                status: 'POSTED',
-                posted_at: { gt: failInfo.time }
-              },
-              select: { id: true }
-            })
-          ]);
-
-          if (!hasLaterSuccessImage && !hasLaterSuccessReel) {
-            publishErrorMap.set(p.id, failInfo.error);
-          }
+        if (failInfo && !hasPublishedAfter(p.id, failInfo.time)) {
+          publishErrorMap.set(p.id, failInfo.error);
         }
       }
     } catch (e: any) {
       /** Bỏ qua lỗi phụ */
     }
 
-    const result = await Promise.all(pages.map(async p => {
-      const times = await this.ztteam_computePageTimesAndNextVideo(p);
+    const result = pages.map(p => {
+      const times = this.ztteam_computeScheduleTimes(
+        p,
+        lastPublishedReelMap.get(p.id) || null,
+        lastPublishedImageMap.get(p.id) || null,
+        nextReelMap.get(p.id) || null,
+        p.default_reel_template_id ? (templateNameMap.get(p.default_reel_template_id) || null) : null,
+      );
 
-      /** ZTTeam: Đếm số lượng bài viết đang chờ xuất bản trong hàng đợi */
-      const pendingImagesCount = await this.prisma.ztteam_images.count({
-        where: { page_id: p.id, is_posted: false, status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] } }
-      });
-      const pendingReelsCount = await this.prisma.ztteam_reels.count({
-        where: { page_id: p.id, is_posted: false, status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] } }
-      });
+      const pendingImagesCount = pendingImagesCountMap.get(p.id) || 0;
+      const pendingReelsCount = pendingReelsCountMap.get(p.id) || 0;
 
       const activeSources = (p.sources || []).filter(s => s.is_active);
       const sourceWebs = activeSources.map(s => {
@@ -870,7 +949,7 @@ export class ZTTeamFacebookService {
         lastPublishError: publishErrorMap.get(p.id) || null,
         /** We do not send accessToken back to frontend for security */
       };
-    }));
+    });
     return result;
   }
 
@@ -890,7 +969,8 @@ export class ZTTeamFacebookService {
       }
     });
 
-    if (!page || page.fb_account.owner_user_id !== userId) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
+    if (!page || (!isAdmin && page.fb_account?.owner_user_id !== userId)) {
       throw new Error('Fanpage không tồn tại hoặc bạn không có quyền');
     }
 
@@ -1063,7 +1143,8 @@ export class ZTTeamFacebookService {
       include: { fb_account: true }
     });
 
-    if (!page || page.fb_account.owner_user_id !== userId) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
+    if (!page || (!isAdmin && page.fb_account?.owner_user_id !== userId)) {
       throw new Error('Fanpage không tồn tại hoặc bạn không có quyền');
     }
 
@@ -1209,13 +1290,14 @@ export class ZTTeamFacebookService {
     }
 
     /** Kiểm tra quyền sở hữu các Page (chấp nhận cả Database UUID lẫn Facebook Page ID) */
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const pages = await this.prisma.ztteam_pages.findMany({
       where: {
         OR: [
           { id: { in: pageIds } },
           { fb_page_id: { in: pageIds } }
         ],
-        fb_account: { owner_user_id: userId }
+        ...(isAdmin ? {} : { fb_account: { owner_user_id: userId } })
       }
     });
 
@@ -1301,13 +1383,14 @@ export class ZTTeamFacebookService {
       throw new BadRequestException('Vui lòng chọn ít nhất 1 Fanpage');
     }
 
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const pages = await this.prisma.ztteam_pages.findMany({
       where: {
         OR: [
           { id: { in: pageIds } },
           { fb_page_id: { in: pageIds } }
         ],
-        fb_account: { owner_user_id: userId }
+        ...(isAdmin ? {} : { fb_account: { owner_user_id: userId } })
       },
       orderBy: { name: 'asc' }
     });
@@ -1446,10 +1529,11 @@ export class ZTTeamFacebookService {
       include: { fb_account: true }
     });
 
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     if (!page) {
       throw new Error('Fanpage không tồn tại trong hệ thống');
     }
-    if (page.fb_account.owner_user_id !== userId) {
+    if (!isAdmin && page.fb_account?.owner_user_id !== userId) {
       throw new Error('Bạn không có quyền thao tác trên Fanpage này');
     }
 
@@ -1485,28 +1569,60 @@ export class ZTTeamFacebookService {
     }
 
     const realFbPageId = page.fb_page_id;
+    const cacheKey = page.id;
+    const cached = this.insightsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
 
     try {
-      const metrics = ['page_media_view', 'page_total_media_view_unique', 'page_views_total', 'page_post_engagements', 'page_daily_follows', 'page_fans'];
-      const results = [];
+      const metrics = ['page_media_view', 'page_total_media_view_unique', 'page_views_total', 'page_post_engagements', 'page_daily_follows'];
+      let results: any[] = [];
 
-      for (const metric of metrics) {
-        try {
-          const res = await firstValueFrom(
-            this.httpService.get(
-              `https://graph.facebook.com/${this.API_VERSION}/${realFbPageId}/insights`,
-              {
-                params: { metric, period: 'day', date_preset: 'last_28d', access_token: page.page_token_encrypted }
-              }
-            )
-          );
-          if (res.data?.data?.length > 0) {
-            results.push(res.data.data[0]);
+      /** Batch all valid insights metrics into a single Graph API request first */
+      try {
+        const batchRes = await firstValueFrom(
+          this.httpService.get(
+            `https://graph.facebook.com/${this.API_VERSION}/${realFbPageId}/insights`,
+            {
+              params: { metric: metrics.join(','), period: 'day', date_preset: 'last_28d', access_token: page.page_token_encrypted },
+              timeout: 10000,
+            }
+          )
+        );
+        if (Array.isArray(batchRes.data?.data)) {
+          results = batchRes.data.data;
+        }
+      } catch {
+        /** Fallback per metric only if one metric is unsupported for this page */
+        for (const metric of metrics) {
+          try {
+            const res = await firstValueFrom(
+              this.httpService.get(
+                `https://graph.facebook.com/${this.API_VERSION}/${realFbPageId}/insights`,
+                {
+                  params: { metric, period: 'day', date_preset: 'last_28d', access_token: page.page_token_encrypted },
+                  timeout: 8000,
+                }
+              )
+            );
+            if (res.data?.data?.length > 0) {
+              results.push(res.data.data[0]);
+            }
+          } catch (e: any) {
+            this.logger.warn(`Failed metric ${metric}:`, e.response?.data?.error?.message);
           }
-        } catch (e: any) {
-          this.logger.warn(`Failed metric ${metric}:`, e.response?.data?.error?.message);
         }
       }
+
+      if (this.insightsCache.size >= 500) {
+        const oldestKey = this.insightsCache.keys().next().value;
+        if (oldestKey) this.insightsCache.delete(oldestKey);
+      }
+      this.insightsCache.set(cacheKey, {
+        expiresAt: Date.now() + this.INSIGHTS_CACHE_TTL_MS,
+        data: results,
+      });
 
       return results;
     } catch (error: any) {
@@ -1557,11 +1673,7 @@ export class ZTTeamFacebookService {
     }
 
     /** Kiểm tra quyền: ADMIN được quyền truy cập mọi Fanpage */
-    const caller = userId ? await this.prisma.ztteam_users.findUnique({
-      where: { id: userId },
-      select: { role: true }
-    }) : null;
-    const isAdmin = caller?.role === 'ADMIN';
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
 
     if (!isAdmin && page.fb_account?.owner_user_id !== userId) {
       throw new Error('Fanpage không tồn tại hoặc bạn không có quyền');
@@ -2050,19 +2162,22 @@ export class ZTTeamFacebookService {
       throw new BadRequestException('Fanpage không tồn tại');
     }
 
-    if (page.fb_account.owner_user_id !== userId) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
+    if (!isAdmin && page.fb_account?.owner_user_id !== userId) {
       throw new BadRequestException('Bạn không có quyền xóa Fanpage này');
     }
 
     const internalPageId = page.id;
 
-    /** Lấy danh sách các Fanpage còn lại của người dùng này để phân bổ lại các bài chưa đăng */
+    /** Lấy danh sách các Fanpage còn lại để phân bổ lại các bài chưa đăng */
     const allRemainingPages = await this.prisma.ztteam_pages.findMany({
       where: {
         id: { not: internalPageId },
-        fb_account: {
-          owner_user_id: userId,
-        },
+        ...(isAdmin ? {} : {
+          fb_account: {
+            owner_user_id: userId,
+          },
+        }),
       },
       orderBy: { id: 'asc' },
     });
@@ -2350,8 +2465,12 @@ export class ZTTeamFacebookService {
   }
 
   async ztteam_togglePageActive(pageId: string, userId: string, isActive: boolean) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const page = await this.prisma.ztteam_pages.findFirst({
-      where: { fb_page_id: pageId, fb_account: { owner_user_id: userId } }
+      where: {
+        OR: [{ fb_page_id: pageId }, { id: pageId }],
+        ...(isAdmin ? {} : { fb_account: { owner_user_id: userId } }),
+      }
     });
 
     if (!page) {
@@ -2371,10 +2490,12 @@ export class ZTTeamFacebookService {
   }
 
   async ztteam_checkAccountHealth(userId: string, accountId?: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
+
     /** 1. Tự động dọn dẹp các bản ghi Nick FB trùng lặp bị rỗng (0 Fanpage) */
     try {
       const allAccounts = await this.prisma.ztteam_fb_accounts.findMany({
-        where: { owner_user_id: userId },
+        where: isAdmin ? undefined : { owner_user_id: userId },
         include: { pages: true }
       });
       
@@ -2411,7 +2532,7 @@ export class ZTTeamFacebookService {
       this.logger.warn(`Deduplicate fb accounts failed: ${e.message}`);
     }
 
-    const whereAccount: any = { owner_user_id: userId };
+    const whereAccount: any = isAdmin ? {} : { owner_user_id: userId };
     if (accountId) whereAccount.id = accountId;
 
     const accounts = await this.prisma.ztteam_fb_accounts.findMany({
@@ -2601,8 +2722,9 @@ export class ZTTeamFacebookService {
   }
 
   async ztteam_getConnectedAccounts(userId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const accounts = await this.prisma.ztteam_fb_accounts.findMany({
-      where: { owner_user_id: userId },
+      where: isAdmin ? undefined : { owner_user_id: userId },
       include: { pages: true },
       orderBy: { created_at: 'desc' }
     });
@@ -2620,8 +2742,9 @@ export class ZTTeamFacebookService {
   }
 
   async ztteam_deleteAccount(accountId: string, userId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const acc = await this.prisma.ztteam_fb_accounts.findFirst({
-      where: { id: accountId, owner_user_id: userId }
+      where: isAdmin ? { id: accountId } : { id: accountId, owner_user_id: userId }
     });
 
     if (!acc) {
@@ -3770,8 +3893,7 @@ export class ZTTeamFacebookService {
       autoApplyBioDesc = true,
     } = body;
 
-    const user = await this.prisma.ztteam_users.findUnique({ where: { id: userId } });
-    const isAdmin = !user || user.role === 'ADMIN';
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
 
     let whereClause: any = { is_active: true };
     if (!isAdmin) {

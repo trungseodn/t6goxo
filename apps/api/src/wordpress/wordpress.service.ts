@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ZTTeamHtmlCleanerService } from './html-cleaner.service';
 import { ztteam_getStorageRoot } from '../common/ztteam_storage.util';
+import { ztteam_isUserAdmin } from '../common/ztteam_auth.util';
 
 @Injectable()
 export class ZTTeamWordpressService {
@@ -192,16 +193,19 @@ export class ZTTeamWordpressService {
       updateData.wp_app_password_encrypted = this.ztteam_encrypt(data.wpAppPassword);
     }
 
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
+
     return this.prisma.ztteam_target_sites.update({
-      where: { id: siteId, owner_user_id: userId },
+      where: isAdmin ? { id: siteId } : { id: siteId, owner_user_id: userId },
       data: updateData
     });
   }
 
   /** ZTTeam: Bật / Tắt nhanh chế độ Đăng Thủ Công cho Website WordPress đích */
   async ztteam_toggleSiteManual(userId: string, siteId: string, isManual: boolean) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     const site = await this.prisma.ztteam_target_sites.findFirst({
-      where: { id: siteId, owner_user_id: userId }
+      where: isAdmin ? { id: siteId } : { id: siteId, owner_user_id: userId }
     });
 
     if (!site) {
@@ -215,8 +219,9 @@ export class ZTTeamWordpressService {
   }
 
   async ztteam_getTargetSites(userId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     return this.prisma.ztteam_target_sites.findMany({
-      where: { owner_user_id: userId },
+      where: isAdmin ? undefined : { owner_user_id: userId },
       select: {
         id: true,
         wp_url: true,
@@ -233,8 +238,9 @@ export class ZTTeamWordpressService {
   }
 
   async ztteam_deleteTargetSite(userId: string, siteId: string) {
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, userId);
     return this.prisma.ztteam_target_sites.deleteMany({
-      where: { id: siteId, owner_user_id: userId }
+      where: isAdmin ? { id: siteId } : { id: siteId, owner_user_id: userId }
     });
   }
 

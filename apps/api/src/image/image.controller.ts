@@ -16,6 +16,7 @@ import { ZTTeamFetcherService } from '../crawler/fetcher.service';
 import { ZTTeamAIService } from '../ai/ai.service';
 import { ZTTeamStoryTestService } from '../story-test/story-test.service';
 import { ZTTeamHookVideoService } from '../media/hook-video.service';
+import { ztteam_isUserAdmin } from '../common/ztteam_auth.util';
 
 @Controller('image')
 export class ZTTeamImageController {
@@ -186,10 +187,13 @@ export class ZTTeamImageController {
       });
       if (p) where.page_id = p.id;
     } else if (req.user?.sub) {
-      where.OR = [
-        { page: { fb_account: { owner_user_id: req.user.sub } } },
-        { page_id: null },
-      ];
+      const isAdmin = await ztteam_isUserAdmin(this.prisma, req.user.sub);
+      if (!isAdmin) {
+        where.OR = [
+          { page: { fb_account: { owner_user_id: req.user.sub } } },
+          { page_id: null },
+        ];
+      }
     }
 
     const failedPosts = await this.prisma.ztteam_images.findMany({
@@ -308,20 +312,23 @@ export class ZTTeamImageController {
       }
       baseWhere = { page_id: p.id };
     } else {
-      baseWhere = {
-        OR: [
-          {
-            page: {
-              fb_account: {
-                owner_user_id: req.user.sub,
+      const isAdmin = await ztteam_isUserAdmin(this.prisma, req.user?.sub);
+      baseWhere = isAdmin
+        ? {}
+        : {
+            OR: [
+              {
+                page: {
+                  fb_account: {
+                    owner_user_id: req.user.sub,
+                  },
+                },
               },
-            },
-          },
-          {
-            page_id: null,
-          },
-        ],
-      };
+              {
+                page_id: null,
+              },
+            ],
+          };
     }
 
     /** Điều kiện where cho danh sách hiển thị */

@@ -9,6 +9,7 @@ import { Observable, fromEvent } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { ZTTeamFacebookService } from '../facebook/facebook.service';
 import { ztteam_getReelsPath } from '../common/ztteam_storage.util';
+import { ztteam_isUserAdmin } from '../common/ztteam_auth.util';
 
 /**
  * ZTTeamRenderController — API endpoints for managing reel rendering.
@@ -140,13 +141,16 @@ export class ZTTeamRenderController {
     if (fbPageId) where.page = { ...where.page, fb_page_id: fbPageId };
     if (status) where.status = status;
 
-    /** Lọc dữ liệu theo User đang đăng nhập (chặn Manager xem của Admin) */
-    where.page = {
-      ...where.page,
-      fb_account: {
-        owner_user_id: req.user.sub
-      }
-    };
+    /** Lọc dữ liệu theo User đang đăng nhập (Admin có toàn quyền xem tất cả) */
+    const isAdmin = await ztteam_isUserAdmin(this.prisma, req.user?.sub);
+    if (!isAdmin) {
+      where.page = {
+        ...where.page,
+        fb_account: {
+          owner_user_id: req.user.sub
+        }
+      };
+    }
 
     const [reels, total] = await Promise.all([
       this.prisma.ztteam_reels.findMany({

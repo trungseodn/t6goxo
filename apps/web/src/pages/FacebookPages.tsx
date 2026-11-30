@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useZTTeamFacebookStore } from '../stores/facebookStore';
 import { useUIStore } from '../stores/uiStore';
@@ -14,6 +14,8 @@ function FanpageCard({ page, isExpired, testingPageId, handleTestPost, handleTog
   const { ztteam_getPageReport, ztteam_deletePage } = useZTTeamFacebookStore();
   const { ztteam_showToast, ztteam_showConfirm } = useUIStore();
   const [insights, setInsights] = useState<any>(null);
+  const [hasLoadedInsights, setHasLoadedInsights] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   const isCurrentlyActive = page.isActive !== false;
 
@@ -30,10 +32,27 @@ function FanpageCard({ page, isExpired, testingPageId, handleTestPost, handleTog
   };
 
   useEffect(() => {
-    if (!isExpired) {
+    if (isExpired || hasLoadedInsights) return;
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setHasLoadedInsights(true);
       ztteam_getPageReport(page.id).then(data => setInsights(data));
+      return;
     }
-  }, [page.id, isExpired]);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setHasLoadedInsights(true);
+          ztteam_getPageReport(page.id).then(data => setInsights(data));
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [page.id, isExpired, hasLoadedInsights]);
 
   /** Xử lý dữ liệu chuỗi 28 ngày cho 3 mini sparklines */
   let viewsChartData: any[] = [];
@@ -137,7 +156,7 @@ function FanpageCard({ page, isExpired, testingPageId, handleTestPost, handleTog
   const postUrl = `https://facebook.com/${page.fb_page_id || page.id}`;
 
   return (
-    <div className={`bg-fb-surface-hover/30 rounded-2xl overflow-hidden transition-all duration-300 shadow-lg hover:shadow-2xl group flex flex-col justify-between ${
+    <div ref={cardRef} className={`bg-fb-surface-hover/30 rounded-2xl overflow-hidden transition-all duration-300 shadow-lg hover:shadow-2xl group flex flex-col justify-between ${
       isSelected ? 'ring-2 ring-fb-blue bg-blue-950/25 shadow-blue-500/20' : ''
     }`}>
       {/** 1. Header Card Section: Nền đồng màu với Footer (bg-fb-surface-hover/70) */}
