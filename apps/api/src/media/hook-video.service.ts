@@ -4,7 +4,7 @@ import { ZTTeamAIService } from '../ai/ai.service';
 import { ZTTeamBgmService } from './bgm.service';
 import { TelegramService, ztteam_extractErrorMessage } from '../telegram/telegram.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { ztteam_getVideosPath, ztteam_getImagesPath, ztteam_getSourceOriginalsPath } from '../common/ztteam_storage.util';
+import { ztteam_getVideosPath, ztteam_getImagesPath, ztteam_getSourceOriginalsPath, ztteam_sanitizeFacebookText } from '../common/ztteam_storage.util';
 import * as path from 'path';
 import * as fs from 'fs';
 import { exec } from 'child_process';
@@ -324,6 +324,49 @@ export class ZTTeamHookVideoService {
     });
   }
 
+  private readonly bgmDurationCache = new Map<string, number>();
+
+  /**
+   * Probes media duration (seconds) via ffprobe with in-memory caching,
+   * and returns randomized start offset + volume so every video has a distinct audio fingerprint.
+   */
+  private async ztteam_getAudioSliceParams(
+    audioPath: string,
+    duration: number,
+  ): Promise<{ startSec: number; volume: string; loopFlag: string }> {
+    let totalDuration = this.bgmDurationCache.get(audioPath);
+    if (totalDuration === undefined) {
+      totalDuration = await new Promise<number>((resolve) => {
+        exec(
+          `ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${audioPath}"`,
+          { timeout: 10000 },
+          (err, stdout) => {
+            const parsed = parseFloat((stdout || '').trim());
+            if (!err && Number.isFinite(parsed) && parsed > 0) {
+              resolve(parsed);
+            } else {
+              resolve(30);
+            }
+          }
+        );
+      });
+      this.bgmDurationCache.set(audioPath, totalDuration);
+    }
+
+    const needsLoop = totalDuration < duration + 2;
+    const maxOffset = Math.max(0, Math.floor(totalDuration - duration - 2));
+    const startSec = maxOffset > 0 ? Math.floor(Math.random() * (maxOffset + 1)) : 0;
+    const volume = (0.80 + Math.random() * 0.14).toFixed(2);
+    const loopFlag = needsLoop ? '-stream_loop -1 ' : '';
+    return { startSec, volume, loopFlag };
+  }
+
+  private ztteam_extractHexColor(raw?: string, fallback: string = '#38bdf8'): string {
+    if (!raw) return fallback;
+    const match = String(raw).match(/#[0-9a-fA-F]{6}\b/);
+    return match ? match[0] : fallback;
+  }
+
   /**
    * ZTTeam: Render video Reel 10s siêu sắc nét từ hình ảnh Hook hoặc Text Story kính mờ Frosted Glass
    */
@@ -557,9 +600,10 @@ export class ZTTeamHookVideoService {
 
         this.logger.log(`[Text Story Reel] Fanpage "${pageName}" (Post: ${imageRecord.wp_post_id}) sử dụng template: ${theme.name}`);
 
-        const rawStory = imageRecord.ai_caption || imageRecord.wp_post_title || '';
+        const cleanTitle = ztteam_sanitizeFacebookText(imageRecord.wp_post_title || 'Compelling Story', { stripAllUrls: true }) || 'Compelling Story';
+        const rawStory = ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true });
         const storyData = await this.aiService.ztteam_generateTextStoryCardContent(
-          imageRecord.wp_post_title || 'Compelling Story',
+          cleanTitle,
           rawStory
         );
 
@@ -1011,7 +1055,7 @@ export class ZTTeamHookVideoService {
           throw new Error('Lỗi Puppeteer: File text_story_frame.png không được tạo thành công.');
         }
 
-        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm || 'kiss_of_spring.mp4';
+        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm || undefined;
         const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
         const videosDir = ztteam_getVideosPath();
@@ -1022,13 +1066,21 @@ export class ZTTeamHookVideoService {
         const timestamp = Date.now();
         const outputFilename = `text_story_reel_${imageId}_${timestamp}.mp4`;
         const outputVideoPath = path.join(videosDir, outputFilename);
-        const duration = 10;
 
-        // Video chữ tĩnh 100% không zoom chậm, hình ảnh sắc nét, viền và chữ đứng yên vững chắc
-        const ffmpegCmd = `ffmpeg -nostdin -y -threads 3 -loop 1 -t ${duration} -i "${framePngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map 0:v -map "[aout]" -c:v libx264 -threads 3 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+        /** Thời lượng linh hoạt 11-14s theo độ dài chữ để tránh fingerprint cố định 10s */
+        const baseDuration = wordCount > 170 ? 13 : wordCount > 130 ? 12 : 11;
+        const duration = baseDuration + Math.floor(Math.random() * 2);
+        const { startSec: audioStartSec, volume: audioVolume, loopFlag } = await this.ztteam_getAudioSliceParams(audioPath, duration);
+        const barColor = this.ztteam_extractHexColor(theme.ctaColor || theme.hlColor, '#38bdf8');
+
+        /**
+         * Chuyển động thực tinh tế (1.002 -> 1.020 breathing zoom) + thanh tiến trình đọc mượt dưới đáy
+         * + cắt ngẫu nhiên đoạn BGM để mỗi video có dấu vân tay hình/tiếng riêng biệt (tránh bị Meta gắn nhãn ảnh tĩnh).
+         */
+        const ffmpegCmd = `ffmpeg -nostdin -y -threads 3 -loop 1 -t ${duration} -i "${framePngPath}" ${loopFlag}-ss ${audioStartSec} -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale='1080*(1.002+0.018*t/${duration})':-1:eval=frame:flags=bilinear,crop=1080:1920:(in_w-1080)/2:(in_h-1920)/2[vid];color=c=${barColor}:s=1080x10:d=${duration}[bar];[vid][bar]overlay=x='-1080+1080*t/${duration}':y=1910:shortest=1[vout];[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=${audioVolume}[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -threads 3 -crf 19 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 6M -maxrate 10M -bufsize 12M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
         await this.ztteam_execFfmpeg(ffmpegCmd, 360000);
-        this.logger.log(`FFmpeg text story render completed: ${outputFilename}`);
+        this.logger.log(`FFmpeg text story render completed: ${outputFilename} (${duration}s, bgm=${path.basename(audioPath)} @ ${audioStartSec}s)`);
 
         const videoUrl = `/storage/videos/${outputFilename}`;
 
@@ -1061,10 +1113,11 @@ export class ZTTeamHookVideoService {
 
       /** 3. Tạo kịch bản Hook 3 đoạn bám sát nội dung gốc bằng AI */
       let hookHtml = '';
-      const rawStory = imageRecord.ai_caption || imageRecord.wp_post_title || '';
+      const cleanTitle = ztteam_sanitizeFacebookText(imageRecord.wp_post_title || 'Compelling Mystery Story', { stripAllUrls: true }) || 'Compelling Mystery Story';
+      const rawStory = ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true });
 
       const aiResult = await this.aiService.ztteam_generateReelHookStory(
-        imageRecord.wp_post_title || 'Compelling Mystery Story',
+        cleanTitle,
         rawStory
       );
       hookHtml = aiResult.hookHtml;
@@ -1354,7 +1407,7 @@ export class ZTTeamHookVideoService {
       }
 
       /** 6. Lấy file nhạc nền BGM từ thư viện */
-      const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm;
+      const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm || undefined;
       const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
       /** 7. Render Video bằng FFmpeg với Cinematic Ken Burns Zoom (1.0 -> 1.035) chuẩn từ test_render_sharp_reel_video.js */
@@ -1366,12 +1419,13 @@ export class ZTTeamHookVideoService {
       const timestamp = Date.now();
       const outputFilename = `hook_reel_${imageId}_${timestamp}.mp4`;
       const outputVideoPath = path.join(videosDir, outputFilename);
-      const duration = 10;
+      const duration = 11 + Math.floor(Math.random() * 3);
+      const { startSec: audioStartSec, volume: audioVolume, loopFlag } = await this.ztteam_getAudioSliceParams(audioPath, duration);
 
-      const ffmpegCmd = `ffmpeg -nostdin -y -threads 3 -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -threads 3 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+      const ffmpegCmd = `ffmpeg -nostdin -y -threads 3 -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" ${loopFlag}-ss ${audioStartSec} -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=${audioVolume}[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -threads 3 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
       await this.ztteam_execFfmpeg(ffmpegCmd, 360000);
-      this.logger.log(`FFmpeg render completed: ${outputFilename}`);
+      this.logger.log(`FFmpeg render completed: ${outputFilename} (${duration}s, bgm=${path.basename(audioPath)} @ ${audioStartSec}s)`);
 
       const videoUrl = `/storage/videos/${outputFilename}`;
 

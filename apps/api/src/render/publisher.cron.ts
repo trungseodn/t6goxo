@@ -5,7 +5,7 @@ import { ZTTeamFacebookService } from '../facebook/facebook.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ztteam_getReelsPath, ztteam_getImagesPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook } from '../common/ztteam_storage.util';
+import { ztteam_getReelsPath, ztteam_getImagesPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook, ztteam_sanitizeFacebookText } from '../common/ztteam_storage.util';
 import { TelegramService, ztteam_extractErrorMessage } from '../telegram/telegram.service';
 
 /**
@@ -609,8 +609,6 @@ export class ZTTeamPublisherCron {
         return;
       }
 
-      let caption = image.ai_caption || image.wp_post_title || '';
-
       const slugify = (text: string) => {
         if (!text) return '';
         return text.toString().toLowerCase()
@@ -626,6 +624,13 @@ export class ZTTeamPublisherCron {
       const isViewThreshold = page.link_mode === 'view_threshold';
       const isNone = page.link_mode === 'none';
       const isImmediate = page.link_mode === 'immediate';
+
+      let caption = ztteam_sanitizeFacebookText(image.ai_caption || image.wp_post_title || '', {
+        stripAllUrls: !(isImmediate && page.add_link_to_caption),
+      });
+      if (!caption) {
+        caption = ztteam_sanitizeFacebookText(image.wp_post_title || '', { stripAllUrls: true });
+      }
 
       if (isImmediate && page.add_link_to_caption && image.wp_post_url) {
         const prefixes = [
@@ -955,7 +960,7 @@ export class ZTTeamPublisherCron {
           const isExpired5Hours = hookAgeMinutes >= 300; /** Đủ 5 tiếng (300 phút) */
 
           /** Chuẩn bị nội dung reply Part 2 + link bài viết */
-          let replyContent = ztteam_rewriteTextForFacebook(img.ai_first_comment);
+          let replyContent = ztteam_sanitizeFacebookText(img.ai_first_comment, { stripAllUrls: false });
           if (!replyContent || replyContent === 'NO_LINK') {
             const utmMedium = this.ztteam_slugify(img.page?.fb_account?.name || 'account');
             const utmCampaign = this.ztteam_slugify(img.page?.name || 'page');

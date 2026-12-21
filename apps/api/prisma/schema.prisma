@@ -103,7 +103,7 @@ model ztteam_pages {
   link_view_threshold            Int      @default(1000)
   link_target_position           String   @default("comment") /** 'comment', 'caption', 'both' */
   link_fallback_hours            Int      @default(24) /** 0 = không fallback, >0 = tự gắn link sau X giờ nếu chưa đạt view */
-  link_fallback_action           String   @default("inject") /** 'inject' (tự gắn link sau X giờ), 'skip' (bỏ qua giữ sạch) */
+  link_fallback_action           String   @default("skip") /** 'inject' (tự gắn link sau X giờ), 'skip' (bỏ qua giữ sạch) */
   schedule_mode                  String   @default("fixed") 
   schedule_fixed_times           String[] @default([]) 
   schedule_immediate_gap_minutes Int      @default(60) 

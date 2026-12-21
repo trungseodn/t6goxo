@@ -90,3 +90,54 @@ export function ztteam_rewriteTextForFacebook(text?: string | null): string {
     .replace(/https?:\/\/st\.melyweb\.net/gi, 'https://lifeofmystory.com')
     .replace(/https?:\/\/story\.banglaixegiare\.com/gi, 'https://lifeofmystory.com');
 }
+
+/**
+ * ZTTeam: Làm sạch triệt để rác Markdown ([](url), [Read Now](url), ### Heading, **)
+ * và loại bỏ URL đối thủ/nguồn cào khỏi văn bản trước khi đăng lên Facebook.
+ * Khi stripAllUrls = true (mặc định cho caption sạch), toàn bộ URL ngoài sẽ bị gỡ bỏ.
+ */
+export function ztteam_sanitizeFacebookText(
+  text?: string | null,
+  options?: { stripAllUrls?: boolean }
+): string {
+  if (!text) return '';
+  const stripAllUrls = options?.stripAllUrls === true;
+  const ownDomainPattern = /(?:lifeofmystory\.com|st\.imsb\.info|st\.melyweb\.net|story\.banglaixegiare\.com)/i;
+
+  let cleaned = ztteam_rewriteTextForFacebook(text)
+    /** Gỡ markdown image ![alt](url) */
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    /** Gỡ markdown link rỗng [](url) */
+    .replace(/\[\s*\]\([^)]*\)/g, '')
+    /** Gỡ markdown link [label](url): nếu label là CTA đọc tiếp hoặc link ngoài thì xóa sạch, ngược lại giữ chữ label */
+    .replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_match, label: string, url: string) => {
+      const trimmedLabel = String(label || '').trim();
+      const isGenericCta = /^(?:read\s*now|read\s*more|continue\s*reading|next\s*chapter|click\s*here|full\s*story|see\s*more|watch\s*now)$/i.test(trimmedLabel);
+      if (isGenericCta || /^https?:\/\//i.test(trimmedLabel)) return '';
+      if (!stripAllUrls && ownDomainPattern.test(url)) {
+        return trimmedLabel ? `${trimmedLabel} ${url}` : url;
+      }
+      return trimmedLabel;
+    })
+    /** Gỡ dấu mở/đóng markdown link bị cắt nửa chừng (do cắt chuỗi 900 ký tự) */
+    .replace(/\[[^\]]*\]\((?:https?:\/\/|www\.)[^\s)\n]*/gi, '')
+    .replace(/(?:^|\s)[a-z0-9.-]+\.(?:feji\.io|idolsgift\.com|cafex\.biz|cfx\.bz|danhngon\.pro|anybooks\.vn|yerenews\.com|vtv24h\.net|thuviencntt\.com)\/[^\s)\]]*\)?/gi, ' ')
+    /** Gỡ heading markdown (### Title -> Title) và định dạng **bold** / __bold__ */
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1');
+
+  /** Loại bỏ các URL trần: nếu stripAllUrls=true xóa hết, ngược lại chỉ giữ domain của hệ thống */
+  cleaned = cleaned.replace(/https?:\/\/[^\s)\]]+/gi, (matchedUrl) => {
+    if (!stripAllUrls && ownDomainPattern.test(matchedUrl)) {
+      return matchedUrl;
+    }
+    return '';
+  });
+
+  return cleaned
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^\s*[\[\]()#]+\s*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}

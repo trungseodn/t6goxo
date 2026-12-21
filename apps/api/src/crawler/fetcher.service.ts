@@ -592,6 +592,13 @@ export class ZTTeamFetcherService {
       .replace(/(?:00:00\s*)+/g, '')
       .replace(/(?:\b0?\d:\d{2}\s*)+/g, '') /** Strip loose timestamps like 0:00 */
       .replace(/!\[.*?\]\([^\s\)]+\)/g, '') /** Remove markdown images */
+      .replace(/\[\s*\]\([^)]*\)/g, '') /** Remove empty markdown links */
+      .replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_m, label: string) => {
+        const t = String(label || '').trim();
+        return /^(?:read\s*now|read\s*more|continue\s*reading|next\s*chapter|click\s*here|full\s*story)$/i.test(t) ? '' : t;
+      })
+      .replace(/^\s*#{1,6}\s+/gm, '') /** Remove markdown heading markers */
+      .replace(/https?:\/\/[^\s)\]]+/gi, '') /** Strip scraped external URLs from story body */
       /** Remove author box, breadcrumbs, reading time, and date patterns */
       .replace(/^(?:Stories|Home|thieponline)\s*$/gim, '')
       .replace(/^(?:Senior Correspondent|Staff Writer|Editor|Author|Contributor)\s*$/gim, '')

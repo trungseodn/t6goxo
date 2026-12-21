@@ -6,7 +6,7 @@ import { ZTTeamFetcherService } from './fetcher.service';
 import { ZTTeamWordpressService } from '../wordpress/wordpress.service';
 import { ZTTeamStoryTestService } from '../story-test/story-test.service';
 import { ZTTeamHookVideoService } from '../media/hook-video.service';
-import { ztteam_getImagesPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook } from '../common/ztteam_storage.util';
+import { ztteam_getImagesPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook, ztteam_sanitizeFacebookText } from '../common/ztteam_storage.util';
 
 @Injectable()
 export class ZTTeamCrawlerService {
@@ -146,8 +146,10 @@ export class ZTTeamCrawlerService {
     this.logger.log(`Posted to WordPress: ID=${wpResult.id}, URL=${wpResult.url}`);
 
     /** 4. Prepare Fanpage Resource: TITLE VIẾT HOA + Part 1 Hook + Part 2 cho comment */
-    const titleUppercase = storyTitle.toUpperCase();
-    const { part1, part2 } = this.fetcherService.ztteam_extractStoryParts(cleanContent, 900, 700);
+    const titleUppercase = ztteam_sanitizeFacebookText(storyTitle, { stripAllUrls: true }).toUpperCase();
+    const extractedParts = this.fetcherService.ztteam_extractStoryParts(cleanContent, 900, 700);
+    const part1 = ztteam_sanitizeFacebookText(extractedParts.part1, { stripAllUrls: true });
+    const part2 = ztteam_sanitizeFacebookText(extractedParts.part2, { stripAllUrls: true });
 
     /** 5. Determine Target Fanpage (Exclusive 1 Post per Fanpage across same Source & Category) */
     const targetPages: any[] = [];
