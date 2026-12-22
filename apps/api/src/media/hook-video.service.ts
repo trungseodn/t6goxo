@@ -4,7 +4,7 @@ import { ZTTeamAIService } from '../ai/ai.service';
 import { ZTTeamBgmService } from './bgm.service';
 import { TelegramService, ztteam_extractErrorMessage } from '../telegram/telegram.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { ztteam_getVideosPath, ztteam_getImagesPath, ztteam_getSourceOriginalsPath, ztteam_sanitizeFacebookText } from '../common/ztteam_storage.util';
+import { ztteam_getVideosPath, ztteam_getImagesPath, ztteam_getSourceOriginalsPath, ztteam_sanitizeFacebookText, ztteam_cleanStoryTitleForFacebook, ztteam_cleanCaptionHeadingLine } from '../common/ztteam_storage.util';
 import * as path from 'path';
 import * as fs from 'fs';
 import { exec } from 'child_process';
@@ -600,8 +600,10 @@ export class ZTTeamHookVideoService {
 
         this.logger.log(`[Text Story Reel] Fanpage "${pageName}" (Post: ${imageRecord.wp_post_id}) sử dụng template: ${theme.name}`);
 
-        const cleanTitle = ztteam_sanitizeFacebookText(imageRecord.wp_post_title || 'Compelling Story', { stripAllUrls: true }) || 'Compelling Story';
-        const rawStory = ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true });
+        const cleanTitle = ztteam_cleanStoryTitleForFacebook(imageRecord.wp_post_title || 'Compelling Story') || 'Compelling Story';
+        const rawStory = ztteam_cleanCaptionHeadingLine(
+          ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true })
+        );
         const storyData = await this.aiService.ztteam_generateTextStoryCardContent(
           cleanTitle,
           rawStory
@@ -1113,8 +1115,10 @@ export class ZTTeamHookVideoService {
 
       /** 3. Tạo kịch bản Hook 3 đoạn bám sát nội dung gốc bằng AI */
       let hookHtml = '';
-      const cleanTitle = ztteam_sanitizeFacebookText(imageRecord.wp_post_title || 'Compelling Mystery Story', { stripAllUrls: true }) || 'Compelling Mystery Story';
-      const rawStory = ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true });
+      const cleanTitle = ztteam_cleanStoryTitleForFacebook(imageRecord.wp_post_title || 'Compelling Mystery Story') || 'Compelling Mystery Story';
+      const rawStory = ztteam_cleanCaptionHeadingLine(
+        ztteam_sanitizeFacebookText(imageRecord.ai_caption || imageRecord.wp_post_title || '', { stripAllUrls: true })
+      );
 
       const aiResult = await this.aiService.ztteam_generateReelHookStory(
         cleanTitle,

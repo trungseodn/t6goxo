@@ -141,3 +141,61 @@ export function ztteam_sanitizeFacebookText(
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
+
+/**
+ * ZTTeam: Làm sạch tiêu đề câu chuyện cho Reels/Fanpage:
+ * - Gỡ mã số rác cuối dòng của web nguồn (-061, 068, 034, #041...) nhưng giữ nguyên năm thật (1995, 2026...)
+ * - Gỡ tiền tố series thừa (PART 6 (THE END):, Part 4 –, CHAPTER 2 -) nếu phần tiêu đề còn lại đủ nghĩa (>= 12 ký tự)
+ */
+export function ztteam_cleanStoryTitleForFacebook(title?: string | null): string {
+  if (!title) return '';
+  let clean = ztteam_sanitizeFacebookText(title, { stripAllUrls: true })
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  /** Gỡ mã số nội bộ cuối tiêu đề: "-061", " - 061", " (034)", " #041", " 034" (số có 0 đứng đầu) */
+  clean = clean
+    .replace(/\s*[-–—#]\s*0?\d{1,3}\s*$/i, '')
+    .replace(/\s*\(\s*0\d{1,3}\s*\)\s*$/i, '')
+    .replace(/\s+0\d{1,3}\s*$/i, '')
+    .trim();
+
+  /** Gỡ tiền tố series như "PART 6 (THE END):", "Part 5 –", "CHAPTER 4 -" nếu phần còn lại >= 12 ký tự */
+  const withoutPrefix = clean
+    .replace(/^(?:PART|CHAPTER|EPISODE|EP\.?)\s*\d+\s*(?:\([^)]*\))?\s*[:\-–—]+\s*/i, '')
+    .trim();
+  if (withoutPrefix.length >= 12) {
+    clean = withoutPrefix;
+  }
+
+  return clean.replace(/^[:\-–—\s]+|[:\-–—\s]+$/g, '').trim();
+}
+
+/**
+ * ZTTeam: Làm sạch dòng tiêu đề đầu tiên trong caption (kể cả bài đã nằm sẵn trong hàng đợi DB)
+ * để loại bỏ PART X / mã số đuôi 034 trước khi đăng hoặc render video.
+ */
+export function ztteam_cleanCaptionHeadingLine(caption?: string | null): string {
+  if (!caption) return '';
+  const lines = caption.split('\n');
+  const firstNonEmptyIdx = lines.findIndex(l => l.trim().length > 0);
+  if (firstNonEmptyIdx === -1) return '';
+
+  const originalFirstLine = lines[firstNonEmptyIdx];
+  const isAllCaps = originalFirstLine === originalFirstLine.toUpperCase() && /[A-Z]/.test(originalFirstLine);
+  const cleanedLine = ztteam_cleanStoryTitleForFacebook(originalFirstLine);
+  if (cleanedLine) {
+    lines[firstNonEmptyIdx] = isAllCaps ? cleanedLine.toUpperCase() : cleanedLine;
+  }
+
+  /** Nếu dòng tiếp theo ngay sau đó cũng chỉ là "Part 3 – ..." lặp lại thì bỏ tiền tố Part */
+  for (let i = firstNonEmptyIdx + 1; i < Math.min(lines.length, firstNonEmptyIdx + 4); i++) {
+    const trimmed = lines[i].trim();
+    if (/^(?:PART|CHAPTER)\s*\d+\s*(?:\([^)]*\))?\s*[:\-–—]/i.test(trimmed)) {
+      const cleanedSub = ztteam_cleanStoryTitleForFacebook(trimmed);
+      lines[i] = cleanedSub;
+    }
+  }
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}

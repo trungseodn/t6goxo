@@ -5,7 +5,7 @@ import { ZTTeamFacebookService } from '../facebook/facebook.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ztteam_getReelsPath, ztteam_getImagesPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook, ztteam_sanitizeFacebookText } from '../common/ztteam_storage.util';
+import { ztteam_getReelsPath, ztteam_getImagesPath, ztteam_getVideosPath, ztteam_getStorageRoot, ztteam_rewriteUrlForFacebook, ztteam_rewriteTextForFacebook, ztteam_sanitizeFacebookText, ztteam_cleanStoryTitleForFacebook, ztteam_cleanCaptionHeadingLine } from '../common/ztteam_storage.util';
 import { TelegramService, ztteam_extractErrorMessage } from '../telegram/telegram.service';
 
 /**
@@ -84,14 +84,17 @@ export class ZTTeamPublisherCron {
         orderBy: { created_at: 'asc' },
       });
 
-      /** 2. Tìm các Ảnh đã tạo xong đang chờ đăng (xếp theo thời gian tạo cũ nhất trước) */
+      /** 2. Tìm các Ảnh/Video đã tạo xong đang chờ đăng (ưu tiên video mới render nhất để tận dụng định dạng mới ngay) */
       const pendingImages = await this.prisma.ztteam_images.findMany({
         where: {
           status: 'COMPLETED',
           is_posted: false,
         },
         include: { page: { include: { fb_account: true } } },
-        orderBy: { created_at: 'asc' },
+        orderBy: [
+          { video_created_at: { sort: 'desc', nulls: 'last' } },
+          { created_at: 'desc' },
+        ],
       });
 
       if (pendingReels.length === 0 && pendingImages.length === 0) {
@@ -625,11 +628,13 @@ export class ZTTeamPublisherCron {
       const isNone = page.link_mode === 'none';
       const isImmediate = page.link_mode === 'immediate';
 
-      let caption = ztteam_sanitizeFacebookText(image.ai_caption || image.wp_post_title || '', {
-        stripAllUrls: !(isImmediate && page.add_link_to_caption),
-      });
+      let caption = ztteam_cleanCaptionHeadingLine(
+        ztteam_sanitizeFacebookText(image.ai_caption || image.wp_post_title || '', {
+          stripAllUrls: !(isImmediate && page.add_link_to_caption),
+        })
+      );
       if (!caption) {
-        caption = ztteam_sanitizeFacebookText(image.wp_post_title || '', { stripAllUrls: true });
+        caption = ztteam_cleanStoryTitleForFacebook(image.wp_post_title || '');
       }
 
       if (isImmediate && page.add_link_to_caption && image.wp_post_url) {
@@ -1336,6 +1341,58 @@ export class ZTTeamPublisherCron {
       } catch (dbErr: any) {
         this.logger.error(`Failed to update fallback status for post ${item.fb_post_id}: ${dbErr.message}`);
       }
+    }
+  }
+
+  /**
+   * ZTTeam: Tự động dọn file ảnh/video vật lý của các bài ĐÃ ĐĂNG quá 3 ngày (chạy mỗi 12 giờ)
+   * Giữ nguyên 100% dữ liệu DB, hàng đợi chưa đăng và toàn bộ media của bài mới đăng trong 3 ngày gần nhất.
+   */
+  @Cron('0 30 */12 * * *')
+  async ztteam_cleanupOldPostedMedia() {
+    if (process.env.ENABLE_AUTO_CRON === 'false') return;
+
+    try {
+      const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+      const oldPosted = await this.prisma.ztteam_images.findMany({
+        where: {
+          is_posted: true,
+          status: 'POSTED',
+          posted_at: { lt: threeDaysAgo },
+        },
+        select: { id: true, video_url: true },
+      });
+
+      if (oldPosted.length === 0) return;
+
+      let removedDirs = 0;
+      let removedVideos = 0;
+
+      for (const item of oldPosted) {
+        const imgDir = ztteam_getImagesPath(item.id);
+        if (fs.existsSync(imgDir)) {
+          try {
+            fs.rmSync(imgDir, { recursive: true, force: true });
+            removedDirs++;
+          } catch (_) {}
+        }
+
+        if (item.video_url) {
+          const videoFile = ztteam_getVideosPath(path.basename(item.video_url));
+          if (fs.existsSync(videoFile)) {
+            try {
+              fs.unlinkSync(videoFile);
+              removedVideos++;
+            } catch (_) {}
+          }
+        }
+      }
+
+      if (removedDirs > 0 || removedVideos > 0) {
+        this.logger.log(`[Auto Media Cleanup] Đã dọn an toàn ${removedDirs} thư mục ảnh và ${removedVideos} file video của bài đã đăng > 3 ngày.`);
+      }
+    } catch (error: any) {
+      this.logger.error(`[Auto Media Cleanup] Lỗi khi dọn media cũ: ${error.message}`);
     }
   }
 }
