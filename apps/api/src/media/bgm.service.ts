@@ -141,14 +141,13 @@ export class ZTTeamBgmService {
   }
 
   /**
-   * ZTTeam: Lấy đường dẫn file BGM tuyệt đối để render video
-   * Mặc định ngẫu nhiên (random) trong đúng 3 bản nhạc tuyển chọn:
-   * 1. kiss_of_spring.mp4
-   * 2. summit.mp4
-   * 3. to_the_top.mp4
+   * ZTTeam: Lấy đường dẫn file BGM tuyệt đối để render video.
+   * Nếu không chỉ định file cụ thể, tự động xoay vòng ngẫu nhiên trên TOÀN BỘ kho nhạc trong storage/bgm
+   * để tối ưu độ đa dạng audio fingerprint cho Reels.
    */
   ztteam_resolveBgmPath(preferredFilename?: string | null): string {
     const bgmDir = ztteam_getBgmPath();
+    const audioExts = ['.mp3', '.m4a', '.wav', '.aac', '.ogg', '.mp4'];
 
     /** 1. Nếu có file chỉ định và tồn tại */
     if (preferredFilename) {
@@ -156,34 +155,36 @@ export class ZTTeamBgmService {
       if (fs.existsSync(p)) return p;
     }
 
-    /** 2. Danh sách 3 file nhạc tuyển chọn mặc định */
-    const TOP_3_BGM = ['kiss_of_spring.mp4', 'summit.mp4', 'to_the_top.mp4'];
-
-    /** Kiểm tra các file khả dụng trong storage/bgm */
-    const availableTopBgm = TOP_3_BGM
-      .map(file => path.join(bgmDir, file))
-      .filter(fullPath => fs.existsSync(fullPath));
-
-    if (availableTopBgm.length > 0) {
-      const randIndex = Math.floor(Math.random() * availableTopBgm.length);
-      return availableTopBgm[randIndex];
-    }
-
-    /** 3. Fallback lấy bất kỳ file âm thanh nào trong thư mục storage/bgm */
+    /** 2. Xoay vòng ngẫu nhiên trên toàn bộ file âm thanh hợp lệ trong storage/bgm */
     if (fs.existsSync(bgmDir)) {
-      const audioExts = ['.mp3', '.m4a', '.wav', '.aac', '.mp4'];
-      const files = fs.readdirSync(bgmDir).filter(f => audioExts.includes(path.extname(f).toLowerCase()));
+      const files = fs
+        .readdirSync(bgmDir)
+        .filter(f => audioExts.includes(path.extname(f).toLowerCase()))
+        .map(f => path.join(bgmDir, f))
+        .filter(fullPath => {
+          try {
+            return fs.statSync(fullPath).size > 10 * 1024;
+          } catch {
+            return false;
+          }
+        });
+
       if (files.length > 0) {
-        const rand = files[Math.floor(Math.random() * files.length)];
-        return path.join(bgmDir, rand);
+        const randIndex = Math.floor(Math.random() * files.length);
+        return files[randIndex];
       }
     }
 
-    /** 4. Fallback về assets/bgm nếu storage chưa có */
+    /** 3. Fallback về assets/bgm nếu storage chưa có */
     const assetsBgmDir = path.join(process.cwd(), 'assets', 'bgm');
-    for (const file of TOP_3_BGM) {
-      const assetPath = path.join(assetsBgmDir, file);
-      if (fs.existsSync(assetPath)) return assetPath;
+    if (fs.existsSync(assetsBgmDir)) {
+      const assetFiles = fs
+        .readdirSync(assetsBgmDir)
+        .filter(f => audioExts.includes(path.extname(f).toLowerCase()));
+      if (assetFiles.length > 0) {
+        const rand = assetFiles[Math.floor(Math.random() * assetFiles.length)];
+        return path.join(assetsBgmDir, rand);
+      }
     }
 
     throw new Error('Không tìm thấy bản nhạc nền BGM nào trong hệ thống');
